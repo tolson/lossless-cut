@@ -15,6 +15,7 @@ import { useGenericDialogContext } from '../components/GenericDialog';
 import * as Dialog from '../components/Dialog';
 import { ButtonRow } from '../components/Dialog';
 import { DialogButton } from '../components/Button';
+import pendoTrack from '../pendoTrack';
 
 
 export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, setWorking, ensureWritableOutDir, customOutDir, batchFiles, enableAutoHtml5ify, setProgress, html5ify, withErrorHandling, showGenericDialog }: {
@@ -41,10 +42,11 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
     try {
       setProgress(0);
       const path = await html5ify({ customOutDir: cod, filePath: fp, speed, hasAudio: ha, hasVideo: hv, onProgress: setProgress });
-      if (!path) return;
+      if (!path) return false;
 
       setPreviewFilePath(path);
       setUsingDummyVideo(speed === 'fastest');
+      return true;
     } finally {
       setProgress(undefined);
     }
@@ -143,6 +145,7 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
     if (!filePath) return;
 
     let selectedOption = rememberConvertToSupportedFormat;
+    let rememberChoice = selectedOption != null;
     if (selectedOption == null || ignoreRememberedValue) {
       let allowedOptions: Html5ifyMode[] = [];
       if (hasAudio && hasVideo) allowedOptions = ['fastest', 'fast-audio-remux', 'fast-audio', 'fast', 'slow', 'slow-audio', 'slowest'];
@@ -152,9 +155,7 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
       const userResponse = await askForHtml5ifySpeed({ allowedOptions, showRemember: true, initialOption: selectedOption });
       console.log('Choice', userResponse);
       if (userResponse == null) return;
-      ({ selectedOption } = userResponse);
-
-      const { rememberChoice } = userResponse;
+      ({ selectedOption, rememberChoice } = userResponse);
 
       setRememberConvertToSupportedFormat(rememberChoice ? selectedOption : undefined);
     }
@@ -163,7 +164,10 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
     try {
       setWorking({ text: i18n.t('Converting to supported format') });
       await withErrorHandling(async () => {
-        await html5ifyAndLoad(customOutDir, filePath, selectedOption, hasVideo, hasAudio);
+        const loaded = await html5ifyAndLoad(customOutDir, filePath, selectedOption, hasVideo, hasAudio);
+
+        // Pendo: the file has been converted and the preview file loaded
+        if (loaded) pendoTrack('file_converted_to_supported_format', { selectedOption, trigger: 'user', hasVideo, hasAudio, rememberChoice });
       }, i18n.t('Failed to convert file. Try a different conversion'));
     } finally {
       setWorking(undefined);
@@ -206,6 +210,9 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
           setTotalProgress();
         }
 
+        // Pendo: every file in the batch list has been processed
+        pendoTrack('batch_conversion_completed', { fileCount: filePaths.length, failedCount: failedFiles.length, speed });
+
         if (failedFiles.length > 0) getSwal().toast.fire({ title: `${i18n.t('Failed to convert files:')} ${failedFiles.join(' ')}`, timer: undefined, showConfirmButton: true });
       }, i18n.t('Failed to batch convert to supported format'));
     } finally {
@@ -216,11 +223,15 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
 
   const getConvertToSupportedFormat = useCallback((fallback: Html5ifyMode) => rememberConvertToSupportedFormat || fallback, [rememberConvertToSupportedFormat]);
 
-  const html5ifyAndLoadWithPreferences = useCallback(async (cod: string | undefined, fp: string, speed: Html5ifyMode, hv: boolean, ha: boolean) => {
+  const html5ifyAndLoadWithPreferences = useCallback(async (cod: string | undefined, fp: string, speed: Html5ifyMode, hv: boolean, ha: boolean, trigger: 'file_load' | 'playback_error') => {
     if (!enableAutoHtml5ify) return;
     setWorking({ text: i18n.t('Converting to supported format') });
-    await html5ifyAndLoad(cod, fp, getConvertToSupportedFormat(speed), hv, ha);
-  }, [enableAutoHtml5ify, setWorking, html5ifyAndLoad, getConvertToSupportedFormat]);
+    const selectedOption = getConvertToSupportedFormat(speed);
+    const loaded = await html5ifyAndLoad(cod, fp, selectedOption, hv, ha);
+
+    // Pendo: the automatic conversion finished and the preview file has been loaded
+    if (loaded) pendoTrack('file_converted_to_supported_format', { selectedOption, trigger, hasVideo: hv, hasAudio: ha, rememberChoice: rememberConvertToSupportedFormat != null });
+  }, [enableAutoHtml5ify, setWorking, getConvertToSupportedFormat, html5ifyAndLoad, rememberConvertToSupportedFormat]);
 
   return { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoadWithPreferences };
 }

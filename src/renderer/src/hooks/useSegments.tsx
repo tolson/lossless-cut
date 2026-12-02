@@ -33,6 +33,7 @@ import { editSegmentByExpressionHelpUrl, selectSegmentByExpressionHelpUrl } from
 import type { Segment as ScopeSegment } from '../../../common/userTypes';
 import type { FfmpegHwAccel } from '../../../common/types';
 import mainApi from '../mainApi';
+import pendoTrack from '../pendoTrack';
 
 const remote = window.require('@electron/remote');
 const { ffmpeg: { blackDetect, silenceDetect } } = remote.require('./index.js');
@@ -177,24 +178,32 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     }, clampDuration);
   }, [clearSegColorCounter, createIndexedSegment, safeSetCutSegments]);
 
-  const detectSegments = useCallback(async ({ name, workingText, errorText, fn }: {
+  const detectSegments = useCallback(async ({ name, workingText, errorText, fn, trackProperties }: {
     name: string,
     workingText: string,
     errorText: string,
     fn: (onSegmentDetected: (seg: SegmentBase) => void) => Promise<{ ffmpegArgs: string[] }>,
+    trackProperties: { mode?: string | undefined, minChange?: string | undefined, rangeDuration: number },
   }) => {
     if (!filePath || workingRef.current) return;
     try {
       setWorking({ text: workingText });
       setProgress(0);
 
+      const startedAt = Date.now();
+      let detectedSegmentCount = 0;
+
       // todo throttle?
       const { ffmpegArgs } = await fn((detectedSegment) => {
         console.log('Detected', name, detectedSegment);
+        detectedSegmentCount += 1;
         loadCutSegments({ segments: [detectedSegment], append: true, getNextCurrentSegIndex: (edl) => edl.length - 1, clampDuration: fileDuration });
         seekAbs(detectedSegment.start);
       });
       appendFfmpegCommandLog(ffmpegArgs);
+
+      // Pendo: the detection finished
+      pendoTrack('segments_auto_detected', { name, detectedSegmentCount, ...trackProperties, durationMs: Date.now() - startedAt });
     } catch (err) {
       if (!(err instanceof Error && err.name === 'AbortError')) handleError({ err, title: errorText });
     } finally {
@@ -314,7 +323,7 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     setFfmpegParametersForDialog(dialogType, parameters);
     invariant(mode === '1' || mode === '2');
     invariant(filePath != null);
-    await detectSegments({ name: 'blackScenes', workingText: i18n.t('Detecting black scenes'), errorText: i18n.t('Failed to detect black scenes'), fn: async (onSegmentDetected) => blackDetect({ filePath, streamId: activeVideoStreamIndex, filterOptions, boundingMode: mode === '1', onProgress: setProgress, onSegmentDetected, from: start, to: end, ffmpegHwaccel }) });
+    await detectSegments({ name: 'blackScenes', workingText: i18n.t('Detecting black scenes'), errorText: i18n.t('Failed to detect black scenes'), fn: async (onSegmentDetected) => blackDetect({ filePath, streamId: activeVideoStreamIndex, filterOptions, boundingMode: mode === '1', onProgress: setProgress, onSegmentDetected, from: start, to: end, ffmpegHwaccel }), trackProperties: { mode, rangeDuration: end - start } });
   }, [currentCutSegOrWholeTimeline, deleteCurrentCutSeg, showParametersDialog, getFfmpegParameters, setFfmpegParametersForDialog, filePath, detectSegments, activeVideoStreamIndex, setProgress, ffmpegHwaccel]);
 
   const detectSilentScenes = useCallback(async () => {
@@ -327,7 +336,7 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     const { mode, ...filterOptions } = parameters;
     invariant(mode === '1' || mode === '2');
     invariant(filePath != null);
-    await detectSegments({ name: 'silentScenes', workingText: i18n.t('Detecting silent scenes'), errorText: i18n.t('Failed to detect silent scenes'), fn: async (onSegmentDetected) => silenceDetect({ filePath, streamId: [...activeAudioStreamIndexes][0], filterOptions, boundingMode: mode === '1', onProgress: setProgress, onSegmentDetected, from: start, to: end, ffmpegHwaccel }) });
+    await detectSegments({ name: 'silentScenes', workingText: i18n.t('Detecting silent scenes'), errorText: i18n.t('Failed to detect silent scenes'), fn: async (onSegmentDetected) => silenceDetect({ filePath, streamId: [...activeAudioStreamIndexes][0], filterOptions, boundingMode: mode === '1', onProgress: setProgress, onSegmentDetected, from: start, to: end, ffmpegHwaccel }), trackProperties: { mode, rangeDuration: end - start } });
   }, [activeAudioStreamIndexes, currentCutSegOrWholeTimeline, deleteCurrentCutSeg, detectSegments, ffmpegHwaccel, filePath, getFfmpegParameters, setFfmpegParametersForDialog, setProgress, showParametersDialog]);
 
   const detectSceneChanges = useCallback(async () => {
@@ -341,7 +350,7 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     // eslint-disable-next-line prefer-destructuring
     const minChange = parameters['minChange'];
     invariant(minChange != null);
-    await detectSegments({ name: 'sceneChanges', workingText: i18n.t('Detecting scene changes'), errorText: i18n.t('Failed to detect scene changes'), fn: async (onSegmentDetected) => ffmpegDetectSceneChanges({ filePath, streamId: activeVideoStreamIndex, minChange, onProgress: setProgress, onSegmentDetected, from: start, to: end, ffmpegHwaccel }) });
+    await detectSegments({ name: 'sceneChanges', workingText: i18n.t('Detecting scene changes'), errorText: i18n.t('Failed to detect scene changes'), fn: async (onSegmentDetected) => ffmpegDetectSceneChanges({ filePath, streamId: activeVideoStreamIndex, minChange, onProgress: setProgress, onSegmentDetected, from: start, to: end, ffmpegHwaccel }), trackProperties: { minChange, rangeDuration: end - start } });
   }, [activeVideoStreamIndex, currentCutSegOrWholeTimeline, deleteCurrentCutSeg, detectSegments, ffmpegHwaccel, filePath, getFfmpegParameters, setFfmpegParametersForDialog, setProgress, showParametersDialog]);
 
   const createSegmentsFromKeyframes = useCallback(async () => {
@@ -352,6 +361,9 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     const keyframes = (await readFrames({ filePath, from: start, to: end, streamIndex: videoStream.index })).filter((frame) => frame.keyframe);
     const newSegments = mapTimesToSegments(keyframes.map((keyframe) => keyframe.time), true);
     loadCutSegments({ segments: newSegments, append: true, getNextCurrentSegIndex: (edl) => edl.length - 1, clampDuration: fileDuration });
+
+    // Pendo: segments have been generated from the keyframes
+    pendoTrack('segments_generated', { method: 'keyframes', segmentCount: newSegments.length, rangeDuration: end - start });
   }, [currentCutSegOrWholeTimeline, deleteCurrentCutSeg, fileDuration, filePath, loadCutSegments, videoStream]);
 
   const removeSegments = useCallback((removeSegmentIds: string[]) => {
@@ -710,6 +722,9 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     if (!segments) return;
     deleteCurrentCutSeg();
     loadCutSegments({ segments: offsetSegments(segments, currentCutSegOrWholeTimeline.start), append: true, getNextCurrentSegIndex: (edl) => edl.length - 1, clampDuration: fileDuration });
+
+    // Pendo: segments have been generated by number of segments
+    pendoTrack('segments_generated', { method: 'num_segments', segmentCount: segments.length, rangeDuration: currentCutSegOrWholeTimeline.duration });
   }, [checkFileOpened, currentCutSegOrWholeTimeline.duration, currentCutSegOrWholeTimeline.start, deleteCurrentCutSeg, fileDuration, loadCutSegments]);
 
   const createFixedDurationSegments = useCallback(async () => {
@@ -719,6 +734,9 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     deleteCurrentCutSeg();
     const segments = makeDurationSegments(segmentDuration, currentCutSegOrWholeTimeline.duration);
     loadCutSegments({ segments: offsetSegments(segments, currentCutSegOrWholeTimeline.start), append: true, getNextCurrentSegIndex: (edl) => edl.length - 1, clampDuration: fileDuration });
+
+    // Pendo: segments have been generated by fixed duration
+    pendoTrack('segments_generated', { method: 'fixed_duration', segmentCount: segments.length, segmentDuration, rangeDuration: currentCutSegOrWholeTimeline.duration });
   }, [checkFileOpened, currentCutSegOrWholeTimeline.duration, currentCutSegOrWholeTimeline.start, deleteCurrentCutSeg, fileDuration, loadCutSegments, parseTimecode, timecodePlaceholder]);
 
   const createFixedByteSizedSegments = useCallback(async () => {
@@ -728,7 +746,11 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     invariant(fileSize != null);
     const segmentDuration = await createFixedByteSixedSegmentsDialog({ fileDuration, fileSize });
     if (segmentDuration == null) return;
-    loadCutSegments({ segments: makeDurationSegments(segmentDuration, fileDuration), append: true, clampDuration: fileDuration });
+    const segments = makeDurationSegments(segmentDuration, fileDuration);
+    loadCutSegments({ segments, append: true, clampDuration: fileDuration });
+
+    // Pendo: segments have been generated by fixed byte size
+    pendoTrack('segments_generated', { method: 'fixed_byte_size', segmentCount: segments.length, segmentDuration, rangeDuration: fileDuration });
   }, [checkFileOpened, fileDuration, loadCutSegments, mainFileMeta]);
 
   const getSegEstimatedSize = useCallback((segment: Pick<StateSegment, 'start' | 'end'>) => {
@@ -745,6 +767,9 @@ function useSegments({ filePath, workingRef, setWorking, setProgress, videoStrea
     if (!segments) return;
     deleteCurrentCutSeg();
     loadCutSegments({ segments: offsetSegments(segments, currentCutSegOrWholeTimeline.start), append: true, getNextCurrentSegIndex: (edl) => edl.length - 1, clampDuration: fileDuration });
+
+    // Pendo: random segments have been generated
+    pendoTrack('segments_generated', { method: 'random', segmentCount: segments.length, rangeDuration: currentCutSegOrWholeTimeline.duration });
   }, [checkFileOpened, currentCutSegOrWholeTimeline.duration, currentCutSegOrWholeTimeline.start, deleteCurrentCutSeg, fileDuration, loadCutSegments]);
 
   const selectSegmentsByLabel = useCallback(async () => {

@@ -126,6 +126,7 @@ import mainApi from './mainApi.js';
 import type { AppEvent } from '../../main/index.js';
 import { appName } from '../../main/common.js';
 import { parse as parsePath, join as pathJoin, basename, dirname } from './util/path';
+import pendoTrack from './pendoTrack';
 
 const { ipcRenderer, webUtils } = window.require('electron');
 const { lstat } = window.require('node:fs/promises');
@@ -138,6 +139,20 @@ hevcPlaybackSupportedPromise.catch((err: unknown) => console.error(err));
 
 function emitEvent(appEvent: AppEvent) {
   ipcRenderer.send('appEvent', appEvent satisfies AppEvent);
+}
+
+// Classifies an export or merge error for Pendo Track Events (export_failed, merge_failed)
+function getFailureTrackProperties(err: unknown) {
+  const outOfSpace = isExecaError(err) && isOutOfSpaceError(err);
+  const muxNotSupported = isExecaError(err) && isMuxNotSupported(err);
+  const outputNotWritable = err instanceof OutputNotWritableError;
+  let failureReason = 'unknown';
+  if (outOfSpace) failureReason = 'out_of_space';
+  else if (muxNotSupported) failureReason = 'mux_not_supported';
+  else if (outputNotWritable) failureReason = 'output_not_writable';
+  else if (err instanceof UserFacingError) failureReason = 'user_facing_error';
+  else if (isExecaError(err)) failureReason = 'ffmpeg_error';
+  return { failureReason, isOutOfSpaceError: outOfSpace, isMuxNotSupported: muxNotSupported, isOutputNotWritable: outputNotWritable };
 }
 
 function App() {
@@ -974,8 +989,32 @@ function App() {
         showOsNotification(i18n.t('Merge finished'));
         openConcatFinishedDialog({ filePath: outPath, notices: [...notices], warnings: [...warnings] });
       }
+
+      // Pendo: the merge job finished and the output file has been written
+      pendoTrack('merge_completed', {
+        fileCount: paths.length,
+        outFormat,
+        includeAllStreams,
+        clearBatchFilesAfterConcat,
+        haveExcludedStreams,
+        segmentsToChapters,
+        inputSize,
+        outputSize,
+        warningCount: warnings.size,
+      });
     } catch (err) {
       if (err instanceof DirectoryAccessDeclinedError || isAbortedError(err)) return;
+
+      // Pendo: the merge failed for a reason other than a user abort or declined folder access
+      const { failureReason, isOutOfSpaceError: outOfSpace, isMuxNotSupported: muxNotSupported } = getFailureTrackProperties(err);
+      pendoTrack('merge_failed', {
+        fileCount: paths.length,
+        outFormat,
+        includeAllStreams,
+        failureReason,
+        isOutOfSpaceError: outOfSpace,
+        isMuxNotSupported: muxNotSupported,
+      });
 
       showOsNotification(i18n.t('Failed to merge'));
 
@@ -1011,7 +1050,7 @@ function App() {
     }
   }, [workingRef, ensureWritableOutDir, customOutDir, setWorking, segmentsToChapters, concatFiles, ffmpegExperimental, preserveMovData, movFastStart, preserveMetadataOnMerge, closeBatch, enableOverwriteOutput, hideAllNotifications, t, showOsNotification, openConcatFinishedDialog, handleConcatFailed]);
 
-  const cleanupFiles = useCallback(async (cleanupChoices2: CleanupChoicesType) => {
+  const cleanupFiles = useCallback(async (cleanupChoices2: CleanupChoicesType, trigger: 'manual' | 'after_export') => {
     // Store paths before we reset state
     const savedPaths = { previewFilePath, sourceFilePath: filePath, projectFilePath: projectFileSavePath };
 
@@ -1034,6 +1073,17 @@ function App() {
       if (cleanupChoices2.trashSourceFile && savedPaths.sourceFilePath) pathsToDelete.push(savedPaths.sourceFilePath);
 
       await deleteFiles({ paths: pathsToDelete, deleteIfTrashFails: cleanupChoices2.deleteIfTrashFails, signal: abortController.signal });
+
+      // Pendo: the selected files have been moved to the trash or deleted
+      pendoTrack('files_cleaned_up', {
+        trashTmpFiles: cleanupChoices2.trashTmpFiles,
+        trashProjectFile: cleanupChoices2.trashProjectFile,
+        trashSourceFile: cleanupChoices2.trashSourceFile,
+        closeFile: cleanupChoices2.closeFile,
+        deleteIfTrashFails: cleanupChoices2.deleteIfTrashFails,
+        fileCount: pathsToDelete.length,
+        trigger,
+      });
     }, i18n.t('Unable to delete file'));
   }, [batchListRemoveFile, clearSegments, filePath, previewFilePath, projectFileSavePath, resetState, setWorking, withErrorHandling]);
 
@@ -1049,7 +1099,7 @@ function App() {
     try {
       const newCleanupChoices = cleanupChoices.askForCleanup ? await askForCleanupChoices() : cleanupChoices;
       // only if not canceled
-      if (newCleanupChoices != null) await cleanupFiles(newCleanupChoices);
+      if (newCleanupChoices != null) await cleanupFiles(newCleanupChoices, 'manual');
     } finally {
       setWorking(undefined);
     }
@@ -1208,7 +1258,7 @@ function App() {
       if (cleanupChoices.cleanupAfterExport) {
         const newCleanupChoices = cleanupChoices.askForCleanup ? await askForCleanupChoices() : cleanupChoices;
         // only if not canceled
-        if (newCleanupChoices) await cleanupFiles(newCleanupChoices);
+        if (newCleanupChoices) await cleanupFiles(newCleanupChoices, 'after_export');
       }
 
       // Note: this should be after cleanup, so we don't accidentally open two dialogs at the same time, leading to error *and* success dialog simultaneously https://github.com/mifi/lossless-cut/issues/2609
@@ -1224,10 +1274,35 @@ function App() {
       setCurrentFileExportCount((c) => c + 1);
 
       emitEvent({ eventName: 'export-complete', paths: exportedPaths });
+
+      // Pendo: the export job finished and the output files have been written
+      pendoTrack('export_completed', {
+        fileFormat,
+        segmentCount: segmentsToExport.length,
+        exportedFileCount: exportedPaths.length,
+        willMerge,
+        keyframeCut,
+        numStreamsToCopy,
+        segmentsToChaptersOnly,
+        exportExtraStreams,
+        autoDeleteMergedSegments,
+        warningCount: warnings.size,
+        exportConfirmEnabled,
+        simpleMode,
+      });
     } catch (err) {
       emitEvent({ eventName: 'export-complete' });
 
       if (isAbortedError(err)) return;
+
+      // Pendo: the export failed for a reason other than a user abort
+      pendoTrack('export_failed', {
+        fileFormat,
+        segmentCount: segmentsToExport.length,
+        willMerge,
+        keyframeCut,
+        ...getFailureTrackProperties(err),
+      });
 
       showOsNotification(i18n.t('Failed to export'));
 
@@ -1287,6 +1362,15 @@ function App() {
           ? await captureFrameFromFfmpeg({ customOutDir, filePath, time: currentTime, captureFormat, quality: captureFrameQuality })
           : await captureFrameFromTag({ customOutDir, filePath, time: currentTime, captureFormat, quality: captureFrameQuality, video });
 
+        // Pendo: a frame has been saved as an image file
+        pendoTrack('snapshot_captured', {
+          destination: 'file',
+          captureFormat,
+          captureFrameMethod: usingFfmpeg ? 'ffmpeg' : 'videotag',
+          captureFrameQuality,
+          usingPreviewFile,
+        });
+
         if (simpleMode && !prefersReducedMotion) shootConfetti();
         if (!hideAllNotifications) openExportFinishedDialog({ filePath: outPath, children: <div style={{ wordWrap: 'break-word' }}>{i18n.t('Screenshot captured to:')} {outPath}</div> });
       }, i18n.t('Failed to capture frame'));
@@ -1321,13 +1405,20 @@ function App() {
         const currentTime = getRelevantTime();
         await captureFrameToClipboard({ filePath, time: currentTime, quality: captureFrameQuality });
 
+        // Pendo: a frame has been copied to the clipboard
+        pendoTrack('snapshot_captured', {
+          destination: 'clipboard',
+          captureFrameQuality,
+          usingPreviewFile,
+        });
+
         if (simpleMode && !prefersReducedMotion) shootConfetti();
         if (!hideAllNotifications) getSwal().toast.fire({ icon: 'info', title: t('Screenshot captured clipboard') });
       }, i18n.t('Failed to capture frame'));
     } finally {
       setWorking(undefined);
     }
-  }, [captureFrameQuality, captureFrameToClipboard, filePath, getRelevantTime, hideAllNotifications, prefersReducedMotion, setWorking, simpleMode, t, withErrorHandling, workingRef]);
+  }, [captureFrameQuality, captureFrameToClipboard, filePath, getRelevantTime, hideAllNotifications, prefersReducedMotion, setWorking, simpleMode, t, usingPreviewFile, withErrorHandling, workingRef]);
 
   const extractSegmentsFramesAsImages = useCallback(async (segments: SegmentBase[]) => {
     if (!filePath || detectedFps == null || workingRef.current || segments.length === 0) return;
@@ -1360,6 +1451,24 @@ function App() {
         invariant(filePath != null);
         lastOutPath = await captureFramesRange({ customOutDir, filePath, fps: detectedFps, fromTime: start, toTime: end, estimatedMaxNumFiles: captureFramesResponse.estimatedMaxNumFiles, captureFormat, quality: captureFrameQuality, filter: captureFramesResponse.filter, outputTimestamps: captureFrameFileNameFormat === 'timestamp', onProgress: (segmentProgress) => handleSegmentProgress(index, segmentProgress) });
       }
+
+      // Pendo: the frames of every segment have been written as images
+      const { filter } = captureFramesResponse;
+      let filterType = 'every_frame';
+      if (areAllSegmentsMarkers) filterType = 'markers';
+      else if (filter?.startsWith('thumbnail=')) filterType = 'thumbnail';
+      else if (filter?.includes('scene')) filterType = 'scene_change';
+      else if (filter?.startsWith('select=')) filterType = 'nth_frame';
+      pendoTrack('frames_extracted', {
+        segmentCount: segments.length,
+        segmentsNumFrames,
+        estimatedMaxNumFiles: captureFramesResponse.estimatedMaxNumFiles,
+        areAllSegmentsMarkers,
+        filterType,
+        captureFormat,
+        captureFrameFileNameFormat,
+        detectedFps,
+      });
       if (!hideAllNotifications && lastOutPath != null) {
         showOsNotification(i18n.t('Frames have been extracted'));
         openExportFinishedDialog({ filePath: lastOutPath, children: <div style={{ wordWrap: 'break-word' }}>{i18n.t('Frames extracted to: {{path}}', { path: outputDir })}</div> });
@@ -1389,11 +1498,15 @@ function App() {
     }
   }, [playingRef, setPlaybackRate, videoRef]);
 
-  const loadEdlFile = useCallback(async ({ path, type, append = false }: { path: string, type: EdlFileType, append?: boolean }) => {
+  const loadEdlFile = useCallback(async ({ path, type, append = false, source = 'open_files' }: { path: string, type: EdlFileType, append?: boolean, source?: 'open_files' | 'auto_load' }) => {
     console.log('Loading EDL file', type, path, append);
+    const segments = await readEdlFile({ type, path, fps: detectedFps });
     // cannot clamDuration because the duration is null (if no file loaded) or duration of a different file (if switching files)
     // because of how react state works
-    loadCutSegments({ segments: await readEdlFile({ type, path, fps: detectedFps }), append });
+    loadCutSegments({ segments, append });
+
+    // Pendo: a project or segment file has been parsed and its segments loaded
+    pendoTrack('project_imported', { type, segmentCount: segments.length, append, source });
   }, [detectedFps, loadCutSegments]);
 
   const loadSubtitleTrackToSegments = useCallback(async (streamId: number) => {
@@ -1408,9 +1521,12 @@ function App() {
   }, [fileDuration, filePath, loadCutSegments, setWorking]);
 
   const loadMedia = useCallback(async ({ filePath: fp, projectPath }: { filePath: string, projectPath?: string | undefined }) => {
+    let projectLoaded = false;
+
     async function tryOpenProjectPath(path: string) {
       if (!(await mainApi.pathExists(path))) return false;
-      await loadEdlFile({ path, type: 'llc' });
+      await loadEdlFile({ path, type: 'llc', source: 'auto_load' });
+      projectLoaded = true;
       return true;
     }
 
@@ -1429,7 +1545,8 @@ function App() {
           // Ok, the file exists. now we have to ask the user, because we need to read that file
           await ensureAccessToSourceDir(fp);
           // Ok, we got access from the user (or already have access), now read the project file
-          await loadEdlFile({ path: sameDirEdlFilePath, type: 'llc' });
+          await loadEdlFile({ path: sameDirEdlFilePath, type: 'llc', source: 'auto_load' });
+          projectLoaded = true;
         }
 
         // OK, we didn't find a project file, instead maybe try to create project (segments) from chapters
@@ -1510,12 +1627,13 @@ function App() {
       if (needsAutoHtml5ify) {
         // Try to auto-html5ify if there are known issues with this file
         // 'fastest' works with almost all video files
-        await html5ifyAndLoadWithPreferences(cod, fp, 'fastest', firstVideoStream != null, firstAudioStream != null);
+        await html5ifyAndLoadWithPreferences(cod, fp, 'fastest', firstVideoStream != null, firstAudioStream != null, 'file_load');
       }
 
       // eslint-disable-next-line unicorn/prefer-ternary
       if (projectPath) {
         await loadEdlFile({ path: projectPath, type: 'llc' });
+        projectLoaded = true;
       } else {
         await tryFindAndLoadProjectFile({ chapters: ffprobeMeta.chapters, cod });
       }
@@ -1557,6 +1675,20 @@ function App() {
       // If not, onVideoError might be triggered before setWorking() has been cleared.
       // https://github.com/mifi/lossless-cut/issues/515
       setFilePath(fp);
+
+      // Pendo: the media file has been probed and opened in the editor
+      pendoTrack('media_file_loaded', {
+        fileFormatNew,
+        streamCount: ffprobeMeta.streams.length,
+        hasVideo: firstVideoStream != null,
+        hasAudio: firstAudioStream != null,
+        validDuration,
+        needsAutoHtml5ify,
+        usedExistingHtml5FriendlyFile: existingHtml5FriendlyFile != null,
+        projectLoaded,
+        fileSize: fileStats.size,
+        timecodeLoaded: timecode != null,
+      });
     } catch (err) {
       if (err instanceof DirectoryAccessDeclinedError) return;
       resetState();
@@ -1696,7 +1828,16 @@ function App() {
     try {
       setWorking({ text: i18n.t('Extracting all streams') });
       setStreamsSelectorShown(false);
-      const [firstExtractedPath] = await extractStreams({ customOutDir, streams: mainCopiedStreams });
+      const extractedPaths = await extractStreams({ customOutDir, streams: mainCopiedStreams });
+      const [firstExtractedPath] = extractedPaths;
+
+      // Pendo: all tracks have been written as separate files
+      pendoTrack('tracks_extracted', {
+        scope: 'all',
+        streamCount: mainCopiedStreams.length,
+        codecTypes: [...new Set(mainCopiedStreams.map((s) => s.codec_type))],
+        extractedFileCount: extractedPaths.length,
+      });
       if (!hideAllNotifications && firstExtractedPath != null) {
         showOsNotification(i18n.t('All tracks have been extracted'));
         openExportFinishedDialog({ filePath: firstExtractedPath, children: i18n.t('All streams have been extracted as separate files') });
@@ -1735,7 +1876,7 @@ function App() {
 
   const toggleKeyboardShortcuts = useCallback(() => setKeyboardShortcutsVisible((v) => !v), []);
 
-  const runAndReloadFile = useCallback(async ({ operation, loadingText, errorText = i18n.t('The operation failed'), nameSuffix }: { operation: (params: { filePath: string, outPath: string }) => Promise<string>, loadingText: string, errorText?: string, nameSuffix: string }) => {
+  const runAndReloadFile = useCallback(async ({ operation, operationName, loadingText, errorText = i18n.t('The operation failed'), nameSuffix }: { operation: (params: { filePath: string, outPath: string }) => Promise<string>, operationName: 'fix_invalid_duration' | 'decimate', loadingText: string, errorText?: string, nameSuffix: string }) => {
     if (!checkFileOpened() || workingRef.current) return;
     try {
       setWorking({ text: loadingText });
@@ -1749,6 +1890,9 @@ function App() {
         await transferTimestamps({ inPath: filePath, outPath, duration: undefined, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart });
 
         await loadMedia({ filePath: newPath });
+
+        // Pendo: the repair tool has written a new file and it has been reloaded
+        pendoTrack('file_repair_operation_completed', { operation: operationName, fileFormat });
       }, errorText);
     } finally {
       setWorking(undefined);
@@ -1762,6 +1906,7 @@ function App() {
       showNotification({ icon: 'info', text: i18n.t('Duration has been fixed') });
       return path;
     },
+    operationName: 'fix_invalid_duration',
     loadingText: i18n.t('Fixing file duration'),
     nameSuffix: 'reformatted',
   }), [fixInvalidDuration, runAndReloadFile, showNotification]);
@@ -1772,6 +1917,7 @@ function App() {
     if (params == null) return;
     await runAndReloadFile({
       operation: async ({ filePath: fp, outPath }) => decimate({ filePath: fp, outPath, ...params }),
+      operationName: 'decimate',
       loadingText: i18n.t('Decimating video'),
       nameSuffix: 'decimated',
     });
@@ -1809,9 +1955,19 @@ function App() {
       const firstIndex = fileMeta.streams[0]!.index;
       // eslint-disable-next-line no-param-reassign
       updateStreamParams(path, firstIndex, (params) => { params.disposition = 'attached_pic'; });
+
+      // Pendo: a frame has been saved and set as cover art
+      pendoTrack('snapshot_captured', {
+        destination: 'cover_art',
+        captureFormat,
+        captureFrameMethod: 'ffmpeg',
+        captureFrameQuality,
+        usingPreviewFile,
+      });
+
       showNotification({ text: i18n.t('Current frame has been set as cover art') });
     }, i18n.t('Failed to capture frame'));
-  }, [addStreamSourceFile, captureFormat, captureFrameFromFfmpeg, captureFrameQuality, customOutDir, filePath, getRelevantTime, showNotification, updateStreamParams, withErrorHandling]);
+  }, [addStreamSourceFile, captureFormat, captureFrameFromFfmpeg, captureFrameQuality, customOutDir, filePath, getRelevantTime, showNotification, updateStreamParams, usingPreviewFile, withErrorHandling]);
 
   const batchLoadPaths = useCallback((newPaths: string[], append?: boolean) => {
     setBatchFiles((existingFiles) => {
@@ -2040,7 +2196,12 @@ function App() {
         }
         const outPath = getDownloadMediaOutPath(newCustomOutDir, `downloaded-media-${Date.now()}.mkv`);
         const downloaded = await promptDownloadMediaUrl(outPath);
-        if (downloaded) await loadMedia({ filePath: outPath });
+        if (downloaded) {
+          await loadMedia({ filePath: outPath });
+
+          // Pendo: the media URL download finished and the file has been loaded
+          pendoTrack('media_url_downloaded', { downloaded, customOutDirSet: customOutDir != null });
+        }
       }, i18n.t('Failed to download URL'));
     } finally {
       setWorking();
@@ -2244,7 +2405,17 @@ function App() {
     try {
       setWorking({ text: i18n.t('Extracting track') });
       // setStreamsSelectorShown(false);
-      const [firstExtractedPath] = await extractStreams({ customOutDir, streams: mainStreams.filter((s) => s.index === index) });
+      const streamsToExtract = mainStreams.filter((s) => s.index === index);
+      const extractedPaths = await extractStreams({ customOutDir, streams: streamsToExtract });
+      const [firstExtractedPath] = extractedPaths;
+
+      // Pendo: the track has been written as a separate file
+      pendoTrack('tracks_extracted', {
+        scope: 'single',
+        streamCount: streamsToExtract.length,
+        codecTypes: [...new Set(streamsToExtract.map((s) => s.codec_type))],
+        extractedFileCount: extractedPaths.length,
+      });
       if (!hideAllNotifications && firstExtractedPath != null) {
         showOsNotification(i18n.t('Track has been extracted'));
         openExportFinishedDialog({ filePath: firstExtractedPath, children: i18n.t('Track has been extracted') });
@@ -2306,7 +2477,7 @@ function App() {
           }
 
           if (hasVideo || hasAudio) {
-            await html5ifyAndLoadWithPreferences(customOutDir, filePath, 'fastest', hasVideo, hasAudio);
+            await html5ifyAndLoadWithPreferences(customOutDir, filePath, 'fastest', hasVideo, hasAudio, 'playback_error');
             showNotNativelySupportedMessage();
           }
         } catch (err) {
@@ -2345,7 +2516,12 @@ function App() {
 
     await withErrorHandling(async () => {
       const edl = await askForEdlImport({ type, fps: detectedFps, fileDuration, defaultPath: type === 'llc' ? getOutDir(customOutDir, filePath) : getFileDir(filePath) });
-      if (edl.length > 0) loadCutSegments({ segments: edl, append: true, clampDuration: fileDuration });
+      if (edl.length > 0) {
+        loadCutSegments({ segments: edl, append: true, clampDuration: fileDuration });
+
+        // Pendo: the imported project or segment file has been parsed and its segments loaded
+        pendoTrack('project_imported', { type, segmentCount: edl.length, append: true, source: 'import_menu' });
+      }
     }, i18n.t('Failed to import project file'));
   }, [checkFileOpened, customOutDir, detectedFps, fileDuration, filePath, loadCutSegments, withErrorHandling]);
 
