@@ -22,3 +22,7 @@ node_modules
 /common-ts-dist
 
 tsconfig.*.tsbuildinfo
+
+# Pendo build identity: the private manifest and the generated runtime module (see the "build" script)
+/.pendo-build
+/src/renderer/src/pendoBuild.js

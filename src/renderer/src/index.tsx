@@ -28,6 +28,7 @@ import type { KeyboardLayoutMap } from './types';
 import App from './App';
 import ErrorBoundary from './ErrorBoundary';
 import './i18n';
+import './pendoInit';
 
 import type { RemoteApiLegacy } from '../../main';
 
