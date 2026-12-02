@@ -28,6 +28,7 @@ import type { KeyboardLayoutMap } from './types';
 import App from './App';
 import ErrorBoundary from './ErrorBoundary';
 import './i18n';
+import { pendoReady } from './pendo';
 
 import type { RemoteApiLegacy } from '../../main';
 
@@ -71,6 +72,10 @@ enableMapSet();
 const { app } = window.require('@electron/remote');
 
 console.log('Version', app.getVersion());
+
+// Pendo can't start without a connection (e.g. offline). Not awaited, so it doesn't hold up rendering
+// eslint-disable-next-line unicorn/prefer-top-level-await
+pendoReady.catch((err: unknown) => console.warn('Failed to start Pendo', err));
 
 
 const container = document.getElementById('root')!;
