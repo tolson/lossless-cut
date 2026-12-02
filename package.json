@@ -18,7 +18,9 @@
     "download-ffmpeg-linux-arm64": "node script/downloadFfmpeg.ts linux-arm64",
     "download-ffmpeg-win32-x64": "node script/downloadFfmpeg.ts win32-x64",
     "download-ffmpeg-win32-arm64": "node script/downloadFfmpeg.ts win32-arm64",
-    "build": "yarn generate-icon && electron-vite build",
+    "build": "yarn generate-icon && yarn pendo-build-create && electron-vite build && yarn pendo-build-register",
+    "pendo-build-create": "pendo build create --manifest=.pendo-build/manifest.json --output=src/renderer/src/pendo-build.js",
+    "pendo-build-register": "pendo build register --manifest=.pendo-build/manifest.json --apiKey=4cb57924-160a-4f3a-b4f0-14adf6e805d3 --env=io --endpoint=https://data.pendo-dev.pendo-dev.com",
     "tsc": "tsc --build",
     "test": "vitest",
     "lint": "oxlint --type-aware --deny-warnings --ignore-pattern 'website/**' && oxlint --deny-warnings website",
@@ -135,6 +137,7 @@
   },
   "dependencies": {
     "@electron/remote": "^2.1.3",
+    "@pendo/web-sdk": "2.352.0",
     "cue-parser": "^0.3.0",
     "electron-devtools-installer": "^4.0.0",
     "electron-store": "5.1.1",

@@ -21,4 +21,8 @@ node_modules
 /preload-ts-dist
 /common-ts-dist
 
+# Pendo build tracking: the private build manifest, and the runtime module `pendo build create` generates for each build
+/.pendo-build
+/src/renderer/src/pendo-build.js
+
 tsconfig.*.tsbuildinfo
