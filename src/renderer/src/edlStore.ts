@@ -11,6 +11,7 @@ import { llcProjectV1Schema, llcProjectV2Schema } from './types';
 import { mapSaveableSegments } from './segments';
 import isDev from './isDev';
 import { basename } from './util/path';
+import trackEvent from './pendo';
 
 const { readFile, writeFile } = window.require('node:fs/promises');
 const cueParser = window.require('cue-parser');
@@ -230,4 +231,6 @@ export async function exportEdlFile({ type, cutSegments, customOutDir, filePath,
   else if (type === 'csv-frames') await saveCsvFrames({ path: savePath, cutSegments, getFrameCount });
   else if (type === 'llc') await saveLlcProject({ savePath, mediaFilePath: filePath, cutSegments });
   else if (type === 'srt') await saveSrt(savePath, cutSegments);
+
+  trackEvent('project_exported', { type, segmentCount: cutSegments.length });
 }
