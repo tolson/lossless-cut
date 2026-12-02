@@ -123,6 +123,7 @@ import GenericDialog, { useDialog } from './components/GenericDialog';
 import useHtml5ify from './hooks/useHtml5ify';
 import WhatsNew from './components/WhatsNew';
 import mainApi from './mainApi.js';
+import { trackPendoEvent, truncatePendoString } from './pendo';
 import type { AppEvent } from '../../main/index.js';
 import { appName } from '../../main/common.js';
 import { parse as parsePath, join as pathJoin, basename, dirname } from './util/path';
@@ -138,6 +139,17 @@ hevcPlaybackSupportedPromise.catch((err: unknown) => console.error(err));
 
 function emitEvent(appEvent: AppEvent) {
   ipcRenderer.send('appEvent', appEvent satisfies AppEvent);
+}
+
+// Failure category for Pendo track events, matching the error dialogs shown to the user
+function getPendoFailureReason(err: unknown) {
+  if (isExecaError(err)) {
+    if (isOutOfSpaceError(err)) return 'disk_full';
+    if (isMuxNotSupported(err)) return 'mux_not_supported';
+  }
+  if (err instanceof OutputNotWritableError) return 'output_not_writable';
+  if (err instanceof UserFacingError) return 'user_facing_error';
+  return 'unknown';
 }
 
 function App() {
@@ -970,12 +982,31 @@ function App() {
       if (!includeAllStreams && haveExcludedStreams) notices.add(i18n.t('Some extra tracks have been discarded. You can change this option before merging.'));
       if (!enableOverwriteOutput) warnings.add(i18n.t('Overwrite output setting is disabled and some files might have been skipped.'));
 
+      // Merge (concat) of batch files finished successfully
+      trackPendoEvent('files_merged', {
+        file_count: paths.length,
+        output_format: outFormat,
+        include_all_streams: includeAllStreams,
+        have_excluded_streams: haveExcludedStreams,
+        segments_to_chapters: segmentsToChapters,
+        clear_batch_files_after_concat: clearBatchFilesAfterConcat,
+        size_check_warning: sizeCheckResult != null,
+      });
+
       if (!hideAllNotifications) {
         showOsNotification(i18n.t('Merge finished'));
         openConcatFinishedDialog({ filePath: outPath, notices: [...notices], warnings: [...warnings] });
       }
     } catch (err) {
       if (err instanceof DirectoryAccessDeclinedError || isAbortedError(err)) return;
+
+      // Merge (concat) of batch files failed for a reason other than the user canceling
+      trackPendoEvent('merge_failed', {
+        failure_reason: getPendoFailureReason(err),
+        file_count: paths.length,
+        output_format: outFormat,
+        include_all_streams: includeAllStreams,
+      });
 
       showOsNotification(i18n.t('Failed to merge'));
 
@@ -1224,10 +1255,35 @@ function App() {
       setCurrentFileExportCount((c) => c + 1);
 
       emitEvent({ eventName: 'export-complete', paths: exportedPaths });
+
+      // Export finished and the output files exist
+      trackPendoEvent('export_completed', {
+        segment_count: segmentsToExport.length,
+        output_format: fileFormat,
+        will_merge: willMerge,
+        keyframe_cut: keyframeCut,
+        num_streams_to_copy: numStreamsToCopy,
+        output_file_count: exportedPaths.length,
+        segments_to_chapters_only: segmentsToChaptersOnly,
+        auto_delete_merged_segments: autoDeleteMergedSegments,
+        export_extra_streams: exportExtraStreams,
+        are_we_cutting: areWeCutting,
+        warning_count: warnings.size,
+        current_file_export_count: currentFileExportCount + 1,
+      });
     } catch (err) {
       emitEvent({ eventName: 'export-complete' });
 
       if (isAbortedError(err)) return;
+
+      // Export failed for a reason other than the user stopping it
+      trackPendoEvent('export_failed', {
+        failure_reason: getPendoFailureReason(err),
+        output_format: fileFormat,
+        segment_count: segmentsToExport.length,
+        will_merge: willMerge,
+        keyframe_cut: keyframeCut,
+      });
 
       showOsNotification(i18n.t('Failed to export'));
 
@@ -1260,7 +1316,7 @@ function App() {
       setWorking(undefined);
       setProgress(undefined);
     }
-  }, [filePath, numStreamsToCopy, haveInvalidSegs, workingRef, setWorking, segmentsToChaptersOnly, cutFileTemplateOrDefault, generateCutFileNames, cutMultiple, outputDir, customOutDir, fileFormat, fileDuration, isRotationSet, effectiveRotation, copyFileStreams, allFilesMeta, keyframeCut, segmentsToExport, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, paramsByFile, detectedFps, willMerge, enableOverwriteOutput, exportConfirmEnabled, mainFileFormat, mainStreams, exportExtraStreams, areWeCutting, simpleMode, prefersReducedMotion, cleanupChoices, hideAllNotifications, segmentsOrInverse.selected, t, cutMergedFileTemplateOrDefault, segmentsToChapters, invertCutSegments, generateCutMergedFileNames, concatCutSegments, autoDeleteMergedSegments, tryDeleteFiles, nonCopiedExtraStreams, extractStreams, askForCleanupChoices, cleanupFiles, showOsNotification, openCutFinishedDialog, handleExportFailed]);
+  }, [filePath, numStreamsToCopy, haveInvalidSegs, workingRef, setWorking, segmentsToChaptersOnly, cutFileTemplateOrDefault, generateCutFileNames, cutMultiple, outputDir, customOutDir, fileFormat, fileDuration, isRotationSet, effectiveRotation, copyFileStreams, allFilesMeta, keyframeCut, segmentsToExport, shortestFlag, ffmpegExperimental, preserveMetadata, preserveMetadataOnMerge, preserveMovData, preserveChapters, movFastStart, avoidNegativeTs, paramsByFile, detectedFps, willMerge, enableOverwriteOutput, exportConfirmEnabled, mainFileFormat, mainStreams, exportExtraStreams, areWeCutting, simpleMode, prefersReducedMotion, cleanupChoices, hideAllNotifications, segmentsOrInverse.selected, t, cutMergedFileTemplateOrDefault, segmentsToChapters, invertCutSegments, generateCutMergedFileNames, concatCutSegments, autoDeleteMergedSegments, tryDeleteFiles, nonCopiedExtraStreams, extractStreams, askForCleanupChoices, cleanupFiles, showOsNotification, openCutFinishedDialog, handleExportFailed, currentFileExportCount]);
 
   const onExportPress = useCallback(async () => {
     if (!filePath) return;
@@ -1286,6 +1342,14 @@ function App() {
         const outPath = usingFfmpeg
           ? await captureFrameFromFfmpeg({ customOutDir, filePath, time: currentTime, captureFormat, quality: captureFrameQuality })
           : await captureFrameFromTag({ customOutDir, filePath, time: currentTime, captureFormat, quality: captureFrameQuality, video });
+
+        trackPendoEvent('snapshot_captured', {
+          destination: 'file',
+          capture_format: captureFormat,
+          capture_method: usingFfmpeg ? 'ffmpeg' : 'videotag',
+          capture_quality: captureFrameQuality,
+          using_preview_file: usingPreviewFile,
+        });
 
         if (simpleMode && !prefersReducedMotion) shootConfetti();
         if (!hideAllNotifications) openExportFinishedDialog({ filePath: outPath, children: <div style={{ wordWrap: 'break-word' }}>{i18n.t('Screenshot captured to:')} {outPath}</div> });
@@ -1321,13 +1385,20 @@ function App() {
         const currentTime = getRelevantTime();
         await captureFrameToClipboard({ filePath, time: currentTime, quality: captureFrameQuality });
 
+        trackPendoEvent('snapshot_captured', {
+          destination: 'clipboard',
+          capture_method: 'ffmpeg',
+          capture_quality: captureFrameQuality,
+          using_preview_file: usingPreviewFile,
+        });
+
         if (simpleMode && !prefersReducedMotion) shootConfetti();
         if (!hideAllNotifications) getSwal().toast.fire({ icon: 'info', title: t('Screenshot captured clipboard') });
       }, i18n.t('Failed to capture frame'));
     } finally {
       setWorking(undefined);
     }
-  }, [captureFrameQuality, captureFrameToClipboard, filePath, getRelevantTime, hideAllNotifications, prefersReducedMotion, setWorking, simpleMode, t, withErrorHandling, workingRef]);
+  }, [captureFrameQuality, captureFrameToClipboard, filePath, getRelevantTime, hideAllNotifications, prefersReducedMotion, setWorking, simpleMode, t, usingPreviewFile, withErrorHandling, workingRef]);
 
   const extractSegmentsFramesAsImages = useCallback(async (segments: SegmentBase[]) => {
     if (!filePath || detectedFps == null || workingRef.current || segments.length === 0) return;
@@ -1360,6 +1431,18 @@ function App() {
         invariant(filePath != null);
         lastOutPath = await captureFramesRange({ customOutDir, filePath, fps: detectedFps, fromTime: start, toTime: end, estimatedMaxNumFiles: captureFramesResponse.estimatedMaxNumFiles, captureFormat, quality: captureFrameQuality, filter: captureFramesResponse.filter, outputTimestamps: captureFrameFileNameFormat === 'timestamp', onProgress: (segmentProgress) => handleSegmentProgress(index, segmentProgress) });
       }
+
+      // All segments have been processed
+      trackPendoEvent('frames_extracted', {
+        segment_count: segments.length,
+        estimated_max_num_files: captureFramesResponse.estimatedMaxNumFiles,
+        capture_format: captureFormat,
+        capture_quality: captureFrameQuality,
+        filter: truncatePendoString(captureFramesResponse.filter),
+        output_timestamps: captureFrameFileNameFormat === 'timestamp',
+        all_segments_markers: areAllSegmentsMarkers,
+      });
+
       if (!hideAllNotifications && lastOutPath != null) {
         showOsNotification(i18n.t('Frames have been extracted'));
         openExportFinishedDialog({ filePath: lastOutPath, children: <div style={{ wordWrap: 'break-word' }}>{i18n.t('Frames extracted to: {{path}}', { path: outputDir })}</div> });
@@ -1389,11 +1472,14 @@ function App() {
     }
   }, [playingRef, setPlaybackRate, videoRef]);
 
-  const loadEdlFile = useCallback(async ({ path, type, append = false }: { path: string, type: EdlFileType, append?: boolean }) => {
+  const loadEdlFile = useCallback(async ({ path, type, append = false, trackImport = true }: { path: string, type: EdlFileType, append?: boolean, trackImport?: boolean }) => {
     console.log('Loading EDL file', type, path, append);
     // cannot clamDuration because the duration is null (if no file loaded) or duration of a different file (if switching files)
     // because of how react state works
-    loadCutSegments({ segments: await readEdlFile({ type, path, fps: detectedFps }), append });
+    const segments = await readEdlFile({ type, path, fps: detectedFps });
+    loadCutSegments({ segments, append });
+    // Automatic project loading when opening a media file is not an import by the user
+    if (trackImport) trackPendoEvent('project_segments_imported', { edl_type: type, segment_count: segments.length, append });
   }, [detectedFps, loadCutSegments]);
 
   const loadSubtitleTrackToSegments = useCallback(async (streamId: number) => {
@@ -1408,9 +1494,12 @@ function App() {
   }, [fileDuration, filePath, loadCutSegments, setWorking]);
 
   const loadMedia = useCallback(async ({ filePath: fp, projectPath }: { filePath: string, projectPath?: string | undefined }) => {
+    let projectLoaded = false;
+
     async function tryOpenProjectPath(path: string) {
       if (!(await mainApi.pathExists(path))) return false;
-      await loadEdlFile({ path, type: 'llc' });
+      await loadEdlFile({ path, type: 'llc', trackImport: false });
+      projectLoaded = true;
       return true;
     }
 
@@ -1429,7 +1518,8 @@ function App() {
           // Ok, the file exists. now we have to ask the user, because we need to read that file
           await ensureAccessToSourceDir(fp);
           // Ok, we got access from the user (or already have access), now read the project file
-          await loadEdlFile({ path: sameDirEdlFilePath, type: 'llc' });
+          await loadEdlFile({ path: sameDirEdlFilePath, type: 'llc', trackImport: false });
+          projectLoaded = true;
         }
 
         // OK, we didn't find a project file, instead maybe try to create project (segments) from chapters
@@ -1515,7 +1605,8 @@ function App() {
 
       // eslint-disable-next-line unicorn/prefer-ternary
       if (projectPath) {
-        await loadEdlFile({ path: projectPath, type: 'llc' });
+        await loadEdlFile({ path: projectPath, type: 'llc', trackImport: false });
+        projectLoaded = true;
       } else {
         await tryFindAndLoadProjectFile({ chapters: ffprobeMeta.chapters, cod });
       }
@@ -1534,10 +1625,12 @@ function App() {
       setMainFileMeta({ ffprobeMeta, stats: { size: fileStats.size, atime: fileStats.atimeMs, mtime: fileStats.mtimeMs, ctime: fileStats.ctimeMs, birthtime: fileStats.birthtimeMs } });
       setCopyStreamIdsForPath(fp, () => copyStreamIdsForPathNew);
       setDetectedFileFormat(fileFormatNew);
+      let recommendedOutFormat: string | undefined;
       if (outFormatLocked) {
         setFileFormat(outFormatLocked);
       } else {
         const recommendedDefaultFormat = mapRecommendedDefaultFormat({ sourceFormat: fileFormatNew, streams: ffprobeMeta.streams });
+        recommendedOutFormat = recommendedDefaultFormat.format;
         if (recommendedDefaultFormat.message) showNotification({ icon: 'info', text: recommendedDefaultFormat.message });
         setFileFormat(recommendedDefaultFormat.format);
       }
@@ -1552,6 +1645,20 @@ function App() {
       } else if (!validDuration) {
         getSwal().toast.fire({ icon: 'warning', timer: 10000, text: i18n.t('This file does not have a valid duration. This may cause issues. You can try to fix the file\'s duration from the File menu') });
       }
+
+      // Media file has been probed and opened
+      trackPendoEvent('media_file_loaded', {
+        detected_file_format: fileFormatNew,
+        recommended_out_format: recommendedOutFormat,
+        has_video: firstVideoStream != null,
+        has_audio: firstAudioStream != null,
+        stream_count: ffprobeMeta.streams.length,
+        valid_duration: validDuration,
+        needs_auto_html5ify: needsAutoHtml5ify,
+        existing_preview_file: existingHtml5FriendlyFile != null,
+        project_loaded: projectLoaded,
+        file_size_bytes: fileStats.size,
+      });
 
       // This needs to be last, because it triggers <video> to load the video
       // If not, onVideoError might be triggered before setWorking() has been cleared.
@@ -1696,7 +1803,13 @@ function App() {
     try {
       setWorking({ text: i18n.t('Extracting all streams') });
       setStreamsSelectorShown(false);
-      const [firstExtractedPath] = await extractStreams({ customOutDir, streams: mainCopiedStreams });
+      const extractedPaths = await extractStreams({ customOutDir, streams: mainCopiedStreams });
+      trackPendoEvent('tracks_extracted', {
+        extraction_scope: 'all',
+        track_count: extractedPaths.length,
+        codec_types: [...new Set(mainCopiedStreams.map((s) => s.codec_type))],
+      });
+      const [firstExtractedPath] = extractedPaths;
       if (!hideAllNotifications && firstExtractedPath != null) {
         showOsNotification(i18n.t('All tracks have been extracted'));
         openExportFinishedDialog({ filePath: firstExtractedPath, children: i18n.t('All streams have been extracted as separate files') });
@@ -1735,7 +1848,7 @@ function App() {
 
   const toggleKeyboardShortcuts = useCallback(() => setKeyboardShortcutsVisible((v) => !v), []);
 
-  const runAndReloadFile = useCallback(async ({ operation, loadingText, errorText = i18n.t('The operation failed'), nameSuffix }: { operation: (params: { filePath: string, outPath: string }) => Promise<string>, loadingText: string, errorText?: string, nameSuffix: string }) => {
+  const runAndReloadFile = useCallback(async ({ operation, operationName, loadingText, errorText = i18n.t('The operation failed'), nameSuffix }: { operation: (params: { filePath: string, outPath: string }) => Promise<string>, operationName: 'fix_invalid_duration' | 'decimate', loadingText: string, errorText?: string, nameSuffix: string }) => {
     if (!checkFileOpened() || workingRef.current) return;
     try {
       setWorking({ text: loadingText });
@@ -1749,6 +1862,8 @@ function App() {
         await transferTimestamps({ inPath: filePath, outPath, duration: undefined, treatInputFileModifiedTimeAsStart, treatOutputFileModifiedTimeAsStart });
 
         await loadMedia({ filePath: newPath });
+
+        trackPendoEvent('file_repaired', { operation: operationName, output_format: fileFormat });
       }, errorText);
     } finally {
       setWorking(undefined);
@@ -1762,6 +1877,7 @@ function App() {
       showNotification({ icon: 'info', text: i18n.t('Duration has been fixed') });
       return path;
     },
+    operationName: 'fix_invalid_duration',
     loadingText: i18n.t('Fixing file duration'),
     nameSuffix: 'reformatted',
   }), [fixInvalidDuration, runAndReloadFile, showNotification]);
@@ -1772,6 +1888,7 @@ function App() {
     if (params == null) return;
     await runAndReloadFile({
       operation: async ({ filePath: fp, outPath }) => decimate({ filePath: fp, outPath, ...params }),
+      operationName: 'decimate',
       loadingText: i18n.t('Decimating video'),
       nameSuffix: 'decimated',
     });
@@ -1809,9 +1926,16 @@ function App() {
       const firstIndex = fileMeta.streams[0]!.index;
       // eslint-disable-next-line no-param-reassign
       updateStreamParams(path, firstIndex, (params) => { params.disposition = 'attached_pic'; });
+      trackPendoEvent('snapshot_captured', {
+        destination: 'cover_art',
+        capture_format: captureFormat,
+        capture_method: 'ffmpeg',
+        capture_quality: captureFrameQuality,
+        using_preview_file: usingPreviewFile,
+      });
       showNotification({ text: i18n.t('Current frame has been set as cover art') });
     }, i18n.t('Failed to capture frame'));
-  }, [addStreamSourceFile, captureFormat, captureFrameFromFfmpeg, captureFrameQuality, customOutDir, filePath, getRelevantTime, showNotification, updateStreamParams, withErrorHandling]);
+  }, [addStreamSourceFile, captureFormat, captureFrameFromFfmpeg, captureFrameQuality, customOutDir, filePath, getRelevantTime, showNotification, updateStreamParams, usingPreviewFile, withErrorHandling]);
 
   const batchLoadPaths = useCallback((newPaths: string[], append?: boolean) => {
     setBatchFiles((existingFiles) => {
@@ -2040,7 +2164,9 @@ function App() {
         }
         const outPath = getDownloadMediaOutPath(newCustomOutDir, `downloaded-media-${Date.now()}.mkv`);
         const downloaded = await promptDownloadMediaUrl(outPath);
-        if (downloaded) await loadMedia({ filePath: outPath });
+        if (!downloaded) return;
+        await loadMedia({ filePath: outPath });
+        trackPendoEvent('media_url_downloaded', { download_succeeded: true });
       }, i18n.t('Failed to download URL'));
     } finally {
       setWorking();
@@ -2244,7 +2370,14 @@ function App() {
     try {
       setWorking({ text: i18n.t('Extracting track') });
       // setStreamsSelectorShown(false);
-      const [firstExtractedPath] = await extractStreams({ customOutDir, streams: mainStreams.filter((s) => s.index === index) });
+      const streamsToExtract = mainStreams.filter((s) => s.index === index);
+      const extractedPaths = await extractStreams({ customOutDir, streams: streamsToExtract });
+      trackPendoEvent('tracks_extracted', {
+        extraction_scope: 'single',
+        track_count: extractedPaths.length,
+        codec_types: [...new Set(streamsToExtract.map((s) => s.codec_type))],
+      });
+      const [firstExtractedPath] = extractedPaths;
       if (!hideAllNotifications && firstExtractedPath != null) {
         showOsNotification(i18n.t('Track has been extracted'));
         openExportFinishedDialog({ filePath: firstExtractedPath, children: i18n.t('Track has been extracted') });
@@ -2336,7 +2469,9 @@ function App() {
   const tryExportEdlFile = useCallback(async (type: EdlExportType) => {
     if (!checkFileOpened() || selectedSegments.length === 0) return;
     await withErrorHandling(async () => {
-      await exportEdlFile({ type, cutSegments: selectedSegments, customOutDir, filePath, getFrameCount });
+      const saved = await exportEdlFile({ type, cutSegments: selectedSegments, customOutDir, filePath, getFrameCount });
+      // The user can cancel the save dialog, so only track when the file was written
+      if (saved) trackPendoEvent('project_exported', { export_type: type, segment_count: selectedSegments.length });
     }, i18n.t('Failed to export project'));
   }, [checkFileOpened, customOutDir, filePath, getFrameCount, selectedSegments, withErrorHandling]);
 
@@ -2345,7 +2480,10 @@ function App() {
 
     await withErrorHandling(async () => {
       const edl = await askForEdlImport({ type, fps: detectedFps, fileDuration, defaultPath: type === 'llc' ? getOutDir(customOutDir, filePath) : getFileDir(filePath) });
-      if (edl.length > 0) loadCutSegments({ segments: edl, append: true, clampDuration: fileDuration });
+      if (edl.length > 0) {
+        loadCutSegments({ segments: edl, append: true, clampDuration: fileDuration });
+        trackPendoEvent('project_segments_imported', { edl_type: type, segment_count: edl.length, append: true });
+      }
     }, i18n.t('Failed to import project file'));
   }, [checkFileOpened, customOutDir, detectedFps, fileDuration, filePath, loadCutSegments, withErrorHandling]);
 
@@ -2403,14 +2541,18 @@ function App() {
 
     async function tryApiAction(event: IpcRendererEvent, { id, action, args }: ApiActionRequest) {
       console.log('API action:', action, args);
+      let success = false;
       try {
         const fn = allActionsMap[action];
         if (!fn) throw new Error(`Action not found: ${action}`);
         // todo validate arguments
         await (args != null ? fn(...args) : fn());
+        success = true;
       } catch (err) {
         console.error(err);
       } finally {
+        // HTTP API actions come from scripts, so no page or feature click can capture them
+        trackPendoEvent('automation_api_action_executed', { action: truncatePendoString(action), has_args: args != null, success });
         // todo correlation ids
         event.sender.send('apiActionResponse', { id });
       }

@@ -221,7 +221,7 @@ export async function exportEdlFile({ type, cutSegments, customOutDir, filePath,
   const defaultPath = getOutPath({ filePath, customOutDir, fileName: `${basename(filePath)}.${ext}` });
 
   const { canceled, filePath: savePath } = await dialog.showSaveDialog({ defaultPath, title: i18n.t('Export project'), ...(filters != null && { filters }) });
-  if (canceled || !savePath) return;
+  if (canceled || !savePath) return false;
   console.log('Saving', type, savePath);
   // eslint-disable-next-line unicorn-js/prefer-switch
   if (type === 'csv') await saveCsv(savePath, cutSegments);
@@ -230,4 +230,5 @@ export async function exportEdlFile({ type, cutSegments, customOutDir, filePath,
   else if (type === 'csv-frames') await saveCsvFrames({ path: savePath, cutSegments, getFrameCount });
   else if (type === 'llc') await saveLlcProject({ savePath, mediaFilePath: filePath, cutSegments });
   else if (type === 'srt') await saveSrt(savePath, cutSegments);
+  return true;
 }

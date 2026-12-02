@@ -15,6 +15,7 @@ import { useGenericDialogContext } from '../components/GenericDialog';
 import * as Dialog from '../components/Dialog';
 import { ButtonRow } from '../components/Dialog';
 import { DialogButton } from '../components/Button';
+import { trackPendoEvent } from '../pendo';
 
 
 export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, setWorking, ensureWritableOutDir, customOutDir, batchFiles, enableAutoHtml5ify, setProgress, html5ify, withErrorHandling, showGenericDialog }: {
@@ -41,10 +42,11 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
     try {
       setProgress(0);
       const path = await html5ify({ customOutDir: cod, filePath: fp, speed, hasAudio: ha, hasVideo: hv, onProgress: setProgress });
-      if (!path) return;
+      if (!path) return false;
 
       setPreviewFilePath(path);
       setUsingDummyVideo(speed === 'fastest');
+      return true;
     } finally {
       setProgress(undefined);
     }
@@ -143,6 +145,7 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
     if (!filePath) return;
 
     let selectedOption = rememberConvertToSupportedFormat;
+    let rememberChoiceForTracking = selectedOption != null;
     if (selectedOption == null || ignoreRememberedValue) {
       let allowedOptions: Html5ifyMode[] = [];
       if (hasAudio && hasVideo) allowedOptions = ['fastest', 'fast-audio-remux', 'fast-audio', 'fast', 'slow', 'slow-audio', 'slowest'];
@@ -155,6 +158,7 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
       ({ selectedOption } = userResponse);
 
       const { rememberChoice } = userResponse;
+      rememberChoiceForTracking = rememberChoice;
 
       setRememberConvertToSupportedFormat(rememberChoice ? selectedOption : undefined);
     }
@@ -163,7 +167,8 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
     try {
       setWorking({ text: i18n.t('Converting to supported format') });
       await withErrorHandling(async () => {
-        await html5ifyAndLoad(customOutDir, filePath, selectedOption, hasVideo, hasAudio);
+        const converted = await html5ifyAndLoad(customOutDir, filePath, selectedOption, hasVideo, hasAudio);
+        if (converted) trackPendoEvent('file_converted_to_supported_format', { speed: selectedOption, is_batch: false, file_count: 1, failed_count: 0, trigger: 'manual', remember_choice: rememberChoiceForTracking });
       }, i18n.t('Failed to convert file. Try a different conversion'));
     } finally {
       setWorking(undefined);
@@ -206,6 +211,8 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
           setTotalProgress();
         }
 
+        trackPendoEvent('file_converted_to_supported_format', { speed, is_batch: true, file_count: filePaths.length, failed_count: failedFiles.length, trigger: 'manual', remember_choice: false });
+
         if (failedFiles.length > 0) getSwal().toast.fire({ title: `${i18n.t('Failed to convert files:')} ${failedFiles.join(' ')}`, timer: undefined, showConfirmButton: true });
       }, i18n.t('Failed to batch convert to supported format'));
     } finally {
@@ -219,8 +226,10 @@ export default function useHtml5ify({ filePath, hasVideo, hasAudio, workingRef, 
   const html5ifyAndLoadWithPreferences = useCallback(async (cod: string | undefined, fp: string, speed: Html5ifyMode, hv: boolean, ha: boolean) => {
     if (!enableAutoHtml5ify) return;
     setWorking({ text: i18n.t('Converting to supported format') });
-    await html5ifyAndLoad(cod, fp, getConvertToSupportedFormat(speed), hv, ha);
-  }, [enableAutoHtml5ify, setWorking, html5ifyAndLoad, getConvertToSupportedFormat]);
+    const selectedSpeed = getConvertToSupportedFormat(speed);
+    const converted = await html5ifyAndLoad(cod, fp, selectedSpeed, hv, ha);
+    if (converted) trackPendoEvent('file_converted_to_supported_format', { speed: selectedSpeed, is_batch: false, file_count: 1, failed_count: 0, trigger: 'automatic', remember_choice: rememberConvertToSupportedFormat != null });
+  }, [enableAutoHtml5ify, setWorking, html5ifyAndLoad, getConvertToSupportedFormat, rememberConvertToSupportedFormat]);
 
   return { previewFilePath, setPreviewFilePath, usingDummyVideo, setUsingDummyVideo, userHtml5ifyCurrentFile, convertFormatBatch, html5ifyAndLoadWithPreferences };
 }
